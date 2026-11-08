@@ -35,8 +35,9 @@
 in {
   config = {
     services.monado = {
-      enable = false;
-      defaultRuntime = false; # Register as default OpenXR runtime
+      enable = true;
+      defaultRuntime = true;
+      highPriority = true;
       package = monado-git;
     };
 
@@ -54,7 +55,7 @@ in {
           (args // {extraBwrapArgs = (args.extraBwrapArgs or []) ++ ["--cap-add ALL"];}));
         extraProfile = ''
           # Allows Monado/WiVRn to be used
-          # export PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1
+          export PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1
           # Fixes timezones on VRChat
           unset TZ
         '';
