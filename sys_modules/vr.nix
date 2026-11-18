@@ -1,7 +1,12 @@
-{inputs}: {pkgs, ...}: let
+{inputs}: {
+  config,
+  pkgs,
+  ...
+}: let
   monado-git = pkgs.callPackage ../packages/monado-git.nix {
     inherit (inputs) monado-src libsurvive-src;
   };
+  wivrn-git = pkgs.callPackage ../packages/wivrn-server-git.nix {};
   patched-bwrap = pkgs.bubblewrap.overrideAttrs (o: {
     patches = (o.patches or []) ++ [./bwrap.patch];
   });
@@ -41,6 +46,19 @@ in {
       package = monado-git;
     };
 
+    # WiVRn points ~/.config/openxr + openvrpaths at itself and restores them
+    # on exit. By default it only does so while a headset is connected;
+    # --early-active-runtime makes it hold them for as long as the service
+    # runs, so `vr-runtime wivrn` (modules/vr.nix) switches immediately.
+    services.wivrn = {
+      enable = true;
+      openFirewall = true;
+      highPriority = true;
+      package = wivrn-git;
+      extraServerFlags = ["--early-active-runtime"];
+      steam.package = config.programs.steam.package;
+    };
+
     systemd.user.services.monado.environment = {
       STEAMVR_LH_ENABLE = "1";
       XRT_COMPOSITOR_COMPUTE = "1";
@@ -51,8 +69,8 @@ in {
     programs.steam = {
       enable = true;
       package = pkgs.steam.override {
-        buildFHSEnv = args: ((pkgs.buildFHSEnv.override {bubblewrap = patched-bwrap;})
-          (args // {extraBwrapArgs = (args.extraBwrapArgs or []) ++ ["--cap-add ALL"];}));
+        # buildFHSEnv = args: ((pkgs.buildFHSEnv.override {bubblewrap = patched-bwrap;})
+        #   (args // {extraBwrapArgs = (args.extraBwrapArgs or []) ++ ["--cap-add ALL"];}));
         extraProfile = ''
           # Allows Monado/WiVRn to be used
           export PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1
