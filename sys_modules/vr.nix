@@ -46,16 +46,16 @@ in {
       package = monado-git;
     };
 
-    # WiVRn points ~/.config/openxr + openvrpaths at itself and restores them
-    # on exit. By default it only does so while a headset is connected;
-    # --early-active-runtime makes it hold them for as long as the service
-    # runs, so `vr-runtime wivrn` (modules/vr.nix) switches immediately.
+    # `vr-runtime wivrn` (modules/vr.nix) points ~/.config/openxr + openvrpaths
+    # at WiVRn, so it is told to leave them alone. Its own handling restores
+    # the previous files whenever a headset session ends (also with
+    # --early-active-runtime, which then never sets them again).
     services.wivrn = {
       enable = true;
       openFirewall = true;
       highPriority = true;
       package = wivrn-git;
-      extraServerFlags = ["--early-active-runtime"];
+      extraServerFlags = ["--no-manage-active-runtime"];
       steam.package = config.programs.steam.package;
     };
 

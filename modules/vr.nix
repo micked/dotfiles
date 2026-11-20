@@ -6,10 +6,15 @@
 }: let
   cfgHome = config.xdg.configHome;
   # Switch the OpenXR/OpenVR runtime between Monado, WiVRn and SteamVR.
-  # Monado's files are staged by home-manager under openxr_monado/openvr_monado
-  # (below) and symlinked into place; WiVRn points the runtime at itself while
-  # its service runs; SteamVR's openvrpaths is a real file that SteamVR and
-  # vrpathreg edit, so it is moved aside rather than regenerated.
+  # Monado's and WiVRn's files are staged by home-manager under
+  # openxr_monado/openxr_wivrn/openvr_monado (below) and symlinked into place;
+  # SteamVR's openvrpaths is a real file that SteamVR and vrpathreg edit, so it
+  # is moved aside rather than regenerated.
+  #
+  # WiVRn is run with --no-manage-active-runtime (sys_modules/vr.nix): left to
+  # itself it swaps the files in when it starts and puts the previous ones back
+  # as soon as the first headset session ends, which leaves them pointing at a
+  # stopped Monado while wivrn.service is still up.
   vr-runtime = pkgs.writeShellApplication {
     name = "vr-runtime";
     runtimeInputs = with pkgs; [coreutils gnugrep procps];
@@ -18,15 +23,19 @@
       vr="${cfgHome}/openvr/openvrpaths.vrpath"
       vr_steam="$vr.steamvr"
       monado_xr="${cfgHome}/openxr_monado/1/active_runtime.json"
+      wivrn_xr="${cfgHome}/openxr_wivrn/1/active_runtime.json"
+      # xrizer, used for OpenVR games under both Monado and WiVRn
       monado_vr="${cfgHome}/openvr_monado/openvrpaths.vrpath"
       steam_xr="${config.xdg.dataHome}/Steam/steamapps/common/SteamVR/steamxr_linux64.json"
 
       current() {
-        if systemctl --user -q is-active wivrn.service; then echo wivrn; return; fi
         local target
         target=$(readlink -f "$xr" 2>/dev/null || true)
         if [ -z "$target" ] || [ ! -e "$target" ]; then echo none
-        elif [ "$target" = "$(readlink -f "$monado_xr")" ]; then echo monado
+        elif [ "$target" = "$(readlink -f "$wivrn_xr")" ]; then
+          if systemctl --user -q is-active wivrn.service; then echo wivrn; else echo "wivrn (service not running)"; fi
+        elif [ "$target" = "$(readlink -f "$monado_xr")" ]; then
+          if systemctl --user -q is-active monado.socket; then echo monado; else echo "monado (socket not listening)"; fi
         elif [ "$target" = "$(readlink -f "$steam_xr")" ]; then echo steamvr
         else echo "other ($target)"
         fi
@@ -48,6 +57,8 @@
 
       stop_all() {
         systemctl --user stop wivrn.service monado.socket monado.service
+        # Left behind by a WiVRn that managed the files itself
+        rm -f "$xr.wivrn-backup" "$vr.wivrn-backup"
       }
 
       if pgrep -x vrserver >/dev/null || pgrep -x vrcompositor >/dev/null; then
@@ -65,9 +76,22 @@
           systemctl --user start monado.socket
           ;;
         wivrn)
-          systemctl --user stop monado.socket monado.service
+          stop_all
           stash_steamvr_paths
-          systemctl --user restart wivrn.service
+          ln -sfn "$wivrn_xr" "$xr"
+          ln -sfn "$monado_vr" "$vr"
+          systemctl --user start wivrn.service
+          # Type=simple: a server that dies on startup (e.g. another
+          # wivrn-server already holding the port) still "starts" fine.
+          sleep 1
+          if ! systemctl --user -q is-active wivrn.service; then
+            echo "wivrn.service failed to start:" >&2
+            journalctl --user -u wivrn.service -n 5 --no-pager -o cat >&2
+            if others=$(pgrep -d ' ' -f 'bin/wivrn-server'); then
+              echo "another wivrn-server is running outside the service (pid $others); stop it first." >&2
+            fi
+            exit 1
+          fi
           ;;
         steamvr)
           stop_all
@@ -99,6 +123,7 @@ in {
   ];
 
   xdg.configFile."openxr_monado/1/active_runtime.json".source = "${osConfig.services.monado.package}/share/openxr/1/openxr_monado.json";
+  xdg.configFile."openxr_wivrn/1/active_runtime.json".source = "${osConfig.services.wivrn.package}/share/openxr/1/openxr_wivrn.json";
   xdg.configFile."openvr_monado/openvrpaths.vrpath".text = let
     steam = "${config.xdg.dataHome}/Steam";
   in
