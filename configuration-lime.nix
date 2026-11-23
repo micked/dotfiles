@@ -124,13 +124,20 @@
       nvidiaSettings = true;
       # package = config.boot.kernelPackages.nvidiaPackages.stable;
       package = config.boot.kernelPackages.nvidiaPackages.mkDriver {
-        version = "595.58.03";
-        sha256_64bit = "sha256-jA1Plnt5MsSrVxQnKu6BAzkrCnAskq+lVRdtNiBYKfk=";
-        sha256_aarch64 = "sha256-hzzIKY1Te8QkCBWR+H5k1FB/HK1UgGhai6cl3wEaPT8=";
-        openSha256 = "sha256-6LvJyT0cMXGS290Dh8hd9rc+nYZqBzDIlItOFk8S4n8=";
-        settingsSha256 = "sha256-2vLF5Evl2D6tRQJo0uUyY3tpWqjvJQ0/Rpxan3NOD3c=";
-        persistencedSha256 = "sha256-AtjM/ml/ngZil8DMYNH+P111ohuk9mWw5t4z7CHjPWw=";
-        patchesOpen = [./sys_modules/nvidia-bsb-dsc-fix.patch];
+        version = "620.73.04";
+        sha256_64bit = "sha256-tfLi1dqENbMlOTBAFbib9+si/grsjNaQW3puip+bjxs=";
+        sha256_aarch64 = "sha256-45QZFS3Hs9hN4tKRrfmripADVpZQqksB7pAEZaS+XkA=";
+        openSha256 = "sha256-+GPU2bXC/QWZTt0eH3dTvI0bMAta1GCdU2WFI4E4LWE=";
+        settingsSha256 = "sha256-Wrv0F7Eo9X/0Xv5DclI9aIe3FcRtbu9okQJuWBjL8es=";
+        persistencedSha256 = "sha256-QOndl1q7veD5aB6AfEe0/K2QHR8+ftLsei/aQrUCN3Q=";
+        patchesOpen = [
+          # Bigscreen Beyond: force max DP link config + VESA DSC 1.1 QP tables
+          ./sys_modules/nvidia-bsb-dsc-fix.patch
+          # HP Reverb G2 at 90 Hz, rebased from the 610.57.04 patch at
+          # https://vronlinux.org/docs/hardware/wmr/#reverb-g2-on-nvidia
+          # (its DSC table hunks are identical to the BSB patch and dropped).
+          ./sys_modules/nvidia-g2-90hz.patch
+        ];
       };
     };
 

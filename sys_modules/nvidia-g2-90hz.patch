@@ -1,0 +1,582 @@
+diff -ruN b/kernel-open/common/inc/nvkms-kapi.h c/kernel-open/common/inc/nvkms-kapi.h
+--- a/kernel-open/common/inc/nvkms-kapi.h
++++ b/kernel-open/common/inc/nvkms-kapi.h
+@@ -563,6 +563,10 @@
+     /* [OUT] ALLM capability (display advertises ALLM support in EDID) */
+     NvBool allmCapable;
+ 
++    /* [OUT] True for VR HMD (MSFT-VR EDID + IS_DIRECTMODE_DISPLAY).
++     * DRM uses this to set connector->display_info.non_desktop. */
++    NvBool isVrHmd;
++
+     /* [IN/OUT] EDID of connected monitor/ Input to override EDID */
+     struct {
+         NvU16  bufferSize;
+@@ -807,6 +811,21 @@
+     );
+ 
+     /*!
++     * Mark an apiHead as lessee-permissive (or clear it). Bypasses the
++     * per-popen flipPermissions check for that head so a DRM lessee's
++     * separate /dev/nvidia-modeset fd can flip without GRANT_PERMISSIONS.
++     * Called from CREATE_LEASE / REVOKE_LEASE in nv_drm.
++     *
++     * \return NV_TRUE on success, NV_FALSE on failure.
++     */
++    NvBool (*setLesseeFlipPermissive)
++    (
++        struct NvKmsKapiDevice *device,
++        NvU32 apiHead,
++        NvBool permissive
++    );
++
++    /*!
+      * Registers for notification, via
+      * NvKmsKapiAllocateDeviceParams::eventCallback, of the events specified
+      * in interestMask.
+diff -ruN b/kernel-open/nvidia-drm/nvidia-drm-connector.c c/kernel-open/nvidia-drm/nvidia-drm-connector.c
+--- a/kernel-open/nvidia-drm/nvidia-drm-connector.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-connector.c
+@@ -247,6 +247,12 @@
+             }
+         }
+ 
++        /* Force non_desktop for VR HMDs: MSFT-VR EDID extension marks them
++         * via a VSDB, not the standard EDID flag the kernel parses. */
++        if (pDetectParams->isVrHmd) {
++            nv_connector->base.display_info.non_desktop = 1;
++        }
++
+         return true;
+     }
+ 
+diff -ruN b/kernel-open/nvidia-drm/nvidia-drm-drv.c c/kernel-open/nvidia-drm/nvidia-drm-drv.c
+--- a/kernel-open/nvidia-drm/nvidia-drm-drv.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-drv.c
+@@ -1100,6 +1100,75 @@
+     nvKms->freeDevice(pDevice);
+ }
+ 
++static void nv_drm_update_lessee_flip_permissive_locked(struct drm_device *dev,
++                                                        NvU32 wantHeads)
++{
++    struct nv_drm_device *nv_dev = to_nv_device(dev);
++    struct drm_crtc *crtc;
++
++    nv_drm_for_each_crtc(crtc, dev) {
++        struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
++        NvBool want, have;
++
++        if (nv_crtc->head >= 32) {
++            continue;
++        }
++
++        want = (wantHeads & NVBIT(nv_crtc->head)) != 0;
++        have = (nv_dev->lesseeFlipPermissiveHeads & NVBIT(nv_crtc->head)) != 0;
++
++        if (want != have &&
++            nvKms->setLesseeFlipPermissive(nv_dev->pDevice, nv_crtc->head,
++                                           want)) {
++            if (want) {
++                nv_dev->lesseeFlipPermissiveHeads |= NVBIT(nv_crtc->head);
++            } else {
++                nv_dev->lesseeFlipPermissiveHeads &= ~NVBIT(nv_crtc->head);
++            }
++        }
++    }
++}
++
++static void nv_drm_sync_lessee_flip_permissive_locked(struct drm_device *dev)
++{
++    struct nv_drm_device *nv_dev = to_nv_device(dev);
++    struct drm_master *master = dev->master;
++    struct drm_crtc *crtc;
++    NvU32 leasedHeads = 0;
++
++    if (nv_dev->pDevice == NULL || master == NULL) {
++        return;
++    }
++
++    mutex_lock(&dev->mode_config.idr_mutex);
++    nv_drm_for_each_crtc(crtc, dev) {
++        struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
++        struct drm_master *lessee;
++        int lessee_id;
++
++        if (nv_crtc->head >= 32) {
++            continue;
++        }
++
++        idr_for_each_entry(&master->lessee_idr, lessee, lessee_id) {
++            if (idr_find(&lessee->leases, crtc->base.id) != NULL) {
++                leasedHeads |= NVBIT(nv_crtc->head);
++                break;
++            }
++        }
++    }
++    mutex_unlock(&dev->mode_config.idr_mutex);
++
++    nv_drm_update_lessee_flip_permissive_locked(dev, leasedHeads);
++}
++
++static void nv_drm_sync_lessee_flip_permissive(struct drm_device *dev)
++{
++    mutex_lock(&dev->master_mutex);
++    nv_drm_sync_lessee_flip_permissive_locked(dev);
++    mutex_unlock(&dev->master_mutex);
++}
++
+ static int __nv_drm_master_set(struct drm_device *dev,
+                                struct drm_file *file_priv, bool from_open)
+ {
+@@ -1114,6 +1183,7 @@
+         return -EINVAL;
+     }
+ 
++    nv_drm_sync_lessee_flip_permissive_locked(dev);
+     return 0;
+ }
+ 
+@@ -1190,6 +1260,9 @@
+ {
+     struct nv_drm_device *nv_dev = to_nv_device(dev);
+ 
++    if (nv_dev->pDevice != NULL) {
++        nv_drm_update_lessee_flip_permissive_locked(dev, 0);
++    }
+     nv_drm_revoke_modeset_permission(dev, file_priv, 0);
+     nv_drm_revoke_sub_ownership(dev);
+ 
+@@ -1749,6 +1822,7 @@
+         dev->mode_config.connector_list.next != NULL &&
+         dev->mode_config.connector_list.prev != NULL) {
+         nv_drm_revoke_modeset_permission(dev, filep, 0);
++        nv_drm_sync_lessee_flip_permissive(dev);
+     }
+ }
+ 
+@@ -1896,7 +1970,9 @@
+ /*
+  * Wrapper around drm_ioctl to hook in to upstream ioctl.
+  *
+- * Currently used to add additional handling to REVOKE_LEASE.
++ * Used to add additional handling to CREATE_LEASE and REVOKE_LEASE: bridge
++ * DRM-lease state to NVKMS flip permissions so the lessee's separate
++ * /dev/nvidia-modeset fd can flip on leased heads.
+  */
+ static long nv_drm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ {
+@@ -1924,6 +2000,11 @@
+         nv_drm_free(objects);
+     }
+ 
++    if ((cmd == DRM_IOCTL_MODE_CREATE_LEASE ||
++         cmd == DRM_IOCTL_MODE_REVOKE_LEASE) && retcode == 0) {
++        nv_drm_sync_lessee_flip_permissive(dev);
++    }
++
+     return retcode;
+ }
+ 
+diff -ruN b/kernel-open/nvidia-drm/nvidia-drm-priv.h c/kernel-open/nvidia-drm/nvidia-drm-priv.h
+--- a/kernel-open/nvidia-drm/nvidia-drm-priv.h
++++ b/kernel-open/nvidia-drm/nvidia-drm-priv.h
+@@ -121,6 +121,8 @@
+ 
+     struct NvKmsKapiDevice *pDevice;
+ 
++    NvU32 lesseeFlipPermissiveHeads;
++
+     /*
+      * Lock to protect drm-subsystem and fields of this structure
+      * from concurrent access.
+diff -ruN b/src/common/modeset/timing/nvt_displayid20.c c/src/common/modeset/timing/nvt_displayid20.c
+--- a/src/common/modeset/timing/nvt_displayid20.c
++++ b/src/common/modeset/timing/nvt_displayid20.c
+@@ -638,16 +638,23 @@
+     pTiming7Block = (const DISPLAYID_2_0_TIMING_7_BLOCK *)pDataBlock;
+ 
+     // Based on the DisplayID_2_0_E7 spec:
+-    // the Future descriptor can be defined with more than 20 Byte per descriptor without creating a new timing type
+-    if (pTiming7Block->header.payload_bytes_len == 0)
++    // the Future descriptor can be defined with more than 20 Byte per descriptor without creating a new timing type.
++    //
++    // G2-Linux fix: previously, the body of this block was only executed when
++    // payload_bytes_len == 0, which silently dropped *all* Type 7 descriptors
++    // for blocks where the revision carries optional payload bytes. VR HMDs
++    // (HP Reverb G2, Bigscreen Beyond) use such blocks for their native modes.
++    // Now we always walk descriptors at the correct stride.
+     {
+-        if (pDataBlock->data_bytes % sizeof(DISPLAYID_2_0_TIMING_7_DESCRIPTOR) != 0)
++        NvU8 stride = (NvU8)(sizeof(DISPLAYID_2_0_TIMING_7_DESCRIPTOR) + pTiming7Block->header.payload_bytes_len);
++
++        if (pDataBlock->data_bytes % stride != 0)
+         {
+             return NVT_STATUS_ERR;
+         }
+ 
+         revision = pTiming7Block->header.revision;
+-        descriptorCount = pDataBlock->data_bytes / (sizeof(DISPLAYID_2_0_TIMING_7_DESCRIPTOR) + pTiming7Block->header.payload_bytes_len);
++        descriptorCount = pDataBlock->data_bytes / stride;
+ 
+         if (descriptorCount < 1 || descriptorCount > DISPLAYID_2_0_TIMING_7_MAX_DESCRIPTORS)
+         {
+@@ -661,8 +668,11 @@
+ 
+         for (i = 0; i < descriptorCount; i++)
+         {
++            const DISPLAYID_2_0_TIMING_7_DESCRIPTOR *pDesc =
++                (const DISPLAYID_2_0_TIMING_7_DESCRIPTOR *)
++                (((const NvU8 *)pTiming7Block->descriptors) + (NvU32)i * stride);
+             NVMISC_MEMSET(&newTiming, 0, sizeof(newTiming));
+-            if (parseDisplayId20Timing7Descriptor(&pTiming7Block->descriptors[i], &newTiming, startSeqNumber+i) == NVT_STATUS_SUCCESS)
++            if (parseDisplayId20Timing7Descriptor(pDesc, &newTiming, startSeqNumber+i) == NVT_STATUS_SUCCESS)
+             {
+                 newTiming.etc.flag |= (revision >= DISPLAYID_2_0_TYPE7_DSC_PASSTHRU_REVISION && pTiming7Block->header.dsc_passthrough == 1) ?
+                                       NVT_FLAG_DISPLAYID_T7_DSC_PASSTHRU :
+@@ -670,16 +680,16 @@
+ 
+                 if (revision >= DISPLAYID_2_0_TYPE7_YCC420_SUPPORT_REVISION)
+                 {
+-                    newTiming.etc.flag |= pTiming7Block->descriptors[i].options.is_preferred_or_ycc420 ? NVT_FLAG_DISPLAYID_T7_T8_EXPLICT_YUV420 : 0;
++                    newTiming.etc.flag |= pDesc->options.is_preferred_or_ycc420 ? NVT_FLAG_DISPLAYID_T7_T8_EXPLICT_YUV420 : 0;
+ 
+-                    if (pTiming7Block->descriptors[i].options.is_preferred_or_ycc420) // YCC 420 support
++                    if (pDesc->options.is_preferred_or_ycc420) // YCC 420 support
+                     {
+                         UPDATE_BPC_FOR_COLORFORMAT(newTiming.etc.yuv420, 0, 1, 1, 1, 0, 1);
+                     }
+                 }
+                 else
+                 {
+-                    newTiming.etc.flag |= pTiming7Block->descriptors[i].options.is_preferred_or_ycc420 ? NVT_FLAG_DISPLAYID_DTD_PREFERRED_TIMING : 0;
++                    newTiming.etc.flag |= pDesc->options.is_preferred_or_ycc420 ? NVT_FLAG_DISPLAYID_DTD_PREFERRED_TIMING : 0;
+                 }
+ 
+                 NVT_SNPRINTF((char *)newTiming.etc.name, sizeof(newTiming.etc.name), "DID20-Type7:#%2d:%dx%dx%3d.%03dHz/%s",
+diff -ruN b/src/common/modeset/timing/nvt_edidext_861.c c/src/common/modeset/timing/nvt_edidext_861.c
+--- a/src/common/modeset/timing/nvt_edidext_861.c
++++ b/src/common/modeset/timing/nvt_edidext_861.c
+@@ -3800,15 +3800,21 @@
+ 
+             pVsdbInfo->desktopUsage = pMsftVsdbPayload->desktopUsage;
+             pVsdbInfo->thirdPartyUsage = pMsftVsdbPayload->thirdPartyUsage;
+-            pVsdbInfo->valid = NV_TRUE;
+-        }
+-        // Version 3 is the latest version of MSFT VSDB at the time of writing this code
+-        // Any update from newer version will be ignored and be parsed as Version 3, till
+-        // we have an explicit handling for newer version here.
+-        if (pVsdbInfo->version >= 3)
+-        {
+-            // Primary Use case is valid from Version 3 and is ignored on previous versions.
++
++            // G2-Linux fix: the Primary Use Case is a fixed 5-bit field in the
++            // second payload byte (NVT_MSFT_VSDB_PAYLOAD::primaryUseCase) and
++            // is present for every VSDB version, not just version 3. Windows
++            // Mixed Reality headsets (HP Reverb G2, Samsung Odyssey, ...) ship
++            // a version-1 MSFT VSDB with this byte set to
++            // MSFT_VSDB_FOR_VIRTUAL_REALITY_HEADSETS, and edid-decode reads it
++            // unconditionally. Reading it for version >= 1 is safe: devices
++            // that predate the field leave those bits 0 (UNDEFINED). Without
++            // this, NVT cannot identify a VR headset and downstream consumers
++            // (e.g. preferred-mode selection for the native panel resolution)
++            // cannot special-case it.
+             pVsdbInfo->primaryUseCase = pMsftVsdbPayload->primaryUseCase;
++
++            pVsdbInfo->valid = NV_TRUE;
+         }
+     }
+ }
+diff -ruN b/src/nvidia-modeset/include/nvkms-types.h c/src/nvidia-modeset/include/nvkms-types.h
+--- a/src/nvidia-modeset/include/nvkms-types.h
++++ b/src/nvidia-modeset/include/nvkms-types.h
+@@ -1326,6 +1326,10 @@
+ 
+     struct {
+         NvU32 numLayers;
++        /* Set when this apiHead's CRTC is DRM-leased; bypasses the per-popen
++         * flipPermissions check so the lessee's separate /dev/nvidia-modeset
++         * fd can flip without GRANT_PERMISSIONS. Managed by nv_drm. */
++        NvBool lesseeFlipPermissive;
+     } apiHead[NVKMS_MAX_HEADS_PER_DISP];
+ 
+     /* GPU-CPU timer difference (gpuTime - cpuTime) */
+diff -ruN b/src/nvidia-modeset/interface/nvkms-api.h c/src/nvidia-modeset/interface/nvkms-api.h
+--- a/src/nvidia-modeset/interface/nvkms-api.h
++++ b/src/nvidia-modeset/interface/nvkms-api.h
+@@ -270,6 +270,7 @@
+     NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED,
+     NVKMS_IOCTL_REGISTER_VBLANK_INTR_CALLBACK,
+     NVKMS_IOCTL_UNREGISTER_VBLANK_INTR_CALLBACK,
++    NVKMS_IOCTL_SET_LESSEE_FLIP_PERMISSIVE,
+ };
+ 
+ 
+@@ -4526,4 +4527,30 @@
+ };
+ 
+ 
++/*
++ * NVKMS_IOCTL_SET_LESSEE_FLIP_PERMISSIVE
++ *
++ * Set/clear an apiHead's lesseeFlipPermissive flag. When set,
++ * nvCheckLayerPermissions() returns TRUE for any popen on that head, bridging
++ * DRM lease (master rights on leased objects) and NVKMS per-popen permissions
++ * (which normally require a GRANT_PERMISSIONS handshake the DRM-lease path
++ * never triggers). Called by nv_drm from CREATE_LEASE / REVOKE_LEASE. Kernel-
++ * mode clients only.
++ */
++
++struct NvKmsSetLesseeFlipPermissiveRequest {
++    NvKmsDeviceHandle deviceHandle;
++    NvU32 apiHead;
++    NvBool permissive;
++};
++
++struct NvKmsSetLesseeFlipPermissiveReply {
++    NvU32 padding;
++};
++
++struct NvKmsSetLesseeFlipPermissiveParams {
++    struct NvKmsSetLesseeFlipPermissiveRequest request;
++    struct NvKmsSetLesseeFlipPermissiveReply reply;
++};
++
+ #endif /* NVKMS_API_H */
+diff -ruN b/src/nvidia-modeset/kapi/interface/nvkms-kapi.h c/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
+--- a/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
++++ b/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
+@@ -563,6 +563,10 @@
+     /* [OUT] ALLM capability (display advertises ALLM support in EDID) */
+     NvBool allmCapable;
+ 
++    /* [OUT] True for VR HMD (MSFT-VR EDID + IS_DIRECTMODE_DISPLAY).
++     * DRM uses this to set connector->display_info.non_desktop. */
++    NvBool isVrHmd;
++
+     /* [IN/OUT] EDID of connected monitor/ Input to override EDID */
+     struct {
+         NvU16  bufferSize;
+@@ -807,6 +811,21 @@
+     );
+ 
+     /*!
++     * Mark an apiHead as lessee-permissive (or clear it). Bypasses the
++     * per-popen flipPermissions check for that head so a DRM lessee's
++     * separate /dev/nvidia-modeset fd can flip without GRANT_PERMISSIONS.
++     * Called from CREATE_LEASE / REVOKE_LEASE in nv_drm.
++     *
++     * \return NV_TRUE on success, NV_FALSE on failure.
++     */
++    NvBool (*setLesseeFlipPermissive)
++    (
++        struct NvKmsKapiDevice *device,
++        NvU32 apiHead,
++        NvBool permissive
++    );
++
++    /*!
+      * Registers for notification, via
+      * NvKmsKapiAllocateDeviceParams::eventCallback, of the events specified
+      * in interestMask.
+diff -ruN b/src/nvidia-modeset/kapi/src/nvkms-kapi.c c/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+--- a/src/nvidia-modeset/kapi/src/nvkms-kapi.c
++++ b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+@@ -1113,6 +1113,28 @@
+                                  sizeof(paramsRevoke));
+ }
+ 
++static NvBool SetLesseeFlipPermissive
++(
++    struct NvKmsKapiDevice *device,
++    NvU32 apiHead,
++    NvBool permissive
++)
++{
++    struct NvKmsSetLesseeFlipPermissiveParams params = { };
++
++    if (device->hKmsDevice == 0x0) {
++        return NV_TRUE;
++    }
++
++    params.request.deviceHandle = device->hKmsDevice;
++    params.request.apiHead = apiHead;
++    params.request.permissive = permissive;
++
++    return nvkms_ioctl_from_kapi(device->pKmsOpen,
++                                 NVKMS_IOCTL_SET_LESSEE_FLIP_PERMISSIVE,
++                                 &params, sizeof(params));
++}
++
+ static NvBool DeclareEventInterest
+ (
+     const struct NvKmsKapiDevice *device,
+@@ -1526,6 +1548,8 @@
+     }
+ 
+     params->connected = pParamsDpyDynamic->reply.connected;
++    params->isVrHmd =
++        pParamsDpyDynamic->reply.isVirtualRealityHeadMountedDisplay;
+ 
+     params->maxWidthInPixels  = pParamsDpyDynamic->reply.maxWidthInPixels;
+     params->maxHeightInPixels = pParamsDpyDynamic->reply.maxHeightInPixels;
+@@ -4204,6 +4228,7 @@
+     funcsTable->revokePermissions    = RevokePermissions;
+     funcsTable->grantSubOwnership    = GrantSubOwnership;
+     funcsTable->revokeSubOwnership   = RevokeSubOwnership;
++    funcsTable->setLesseeFlipPermissive = SetLesseeFlipPermissive;
+ 
+     funcsTable->declareEventInterest = DeclareEventInterest;
+ 
+diff -ruN b/src/nvidia-modeset/src/nvkms.c c/src/nvidia-modeset/src/nvkms.c
+--- a/src/nvidia-modeset/src/nvkms.c
++++ b/src/nvidia-modeset/src/nvkms.c
+@@ -4867,6 +4867,32 @@
+     return TRUE;
+ }
+ 
++static NvBool SetLesseeFlipPermissive(
++    struct NvKmsPerOpen *pOpen,
++    void *pParamsVoid)
++{
++    const struct NvKmsSetLesseeFlipPermissiveParams *pParams = pParamsVoid;
++    struct NvKmsPerOpenDev *pOpenDev =
++        GetPerOpenDev(pOpen, pParams->request.deviceHandle);
++
++    if (pOpenDev == NULL) {
++        return FALSE;
++    }
++    if (pOpen->clientType != NVKMS_CLIENT_KERNEL_SPACE) {
++        return FALSE;
++    }
++    if (!nvKmsOpenDevHasSubOwnerPermissionOrBetter(pOpenDev)) {
++        return FALSE;
++    }
++    if (pParams->request.apiHead >= ARRAY_LEN(pOpenDev->pDevEvo->apiHead)) {
++        return FALSE;
++    }
++
++    pOpenDev->pDevEvo->apiHead[pParams->request.apiHead].lesseeFlipPermissive =
++        pParams->request.permissive;
++    return TRUE;
++}
++
+ /*!
+  * Perform the ioctl operation requested by the client.
+  *
+@@ -4994,6 +5020,7 @@
+         ENTRY(NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED, FramebufferConsoleDisabled),
+         ENTRY(NVKMS_IOCTL_REGISTER_VBLANK_INTR_CALLBACK, RegisterVblankIntrCallback),
+         ENTRY(NVKMS_IOCTL_UNREGISTER_VBLANK_INTR_CALLBACK, UnregisterVblankIntrCallback),
++        ENTRY(NVKMS_IOCTL_SET_LESSEE_FLIP_PERMISSIVE, SetLesseeFlipPermissive),
+     };
+ 
+     struct NvKmsPerOpen *pOpen = pOpenVoid;
+diff -ruN b/src/nvidia-modeset/src/nvkms-dpy.c c/src/nvidia-modeset/src/nvkms-dpy.c
+--- a/src/nvidia-modeset/src/nvkms-dpy.c
++++ b/src/nvidia-modeset/src/nvkms-dpy.c
+@@ -3707,7 +3707,8 @@
+ 
+             if (pDpyEvo->parsedEdid.valid &&
+                 info->input.isDigital && info->version >= NVT_EDID_VER_1_4) {
+-                if (info->input.u.digital.bpc < 8) {
++                if (info->input.u.digital.bpc != 0 &&
++                    info->input.u.digital.bpc < 8) {
+                     colorFormatsInfo.rgb444.maxBpc =
+                         NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6;
+                     colorFormatsInfo.yuv444.maxBpc =
+diff -ruN b/src/nvidia-modeset/src/nvkms-flip.c c/src/nvidia-modeset/src/nvkms-flip.c
+--- a/src/nvidia-modeset/src/nvkms-flip.c
++++ b/src/nvidia-modeset/src/nvkms-flip.c
+@@ -50,6 +50,12 @@
+     const NvU8 allLayersMask = NVBIT(pDevEvo->apiHead[apiHead].numLayers) - 1;
+     NvU8 layerMask = 0;
+ 
++    /* DRM-lease: nv_drm marks leased heads permissive so the lessee's separate
++     * NVKMS popen (no GRANT_PERMISSIONS handshake) can flip. */
++    if (pDevEvo->apiHead[apiHead].lesseeFlipPermissive) {
++        return TRUE;
++    }
++
+     layerMask = pFlipPermissions->head[apiHead].layerMask;
+ 
+     /*
+diff -ruN b/src/nvidia-modeset/src/nvkms-modepool.c c/src/nvidia-modeset/src/nvkms-modepool.c
+--- a/src/nvidia-modeset/src/nvkms-modepool.c
++++ b/src/nvidia-modeset/src/nvkms-modepool.c
+@@ -382,6 +382,55 @@
+         return FALSE;
+     }
+ 
++    /*
++     * G2-Linux fix: for VR headsets, flag the native (highest-resolution)
++     * panel mode as preferred.
++     *
++     * VR HMDs (HP Reverb G2, other Windows Mixed Reality headsets, ...)
++     * advertise their full-resolution native panel mode through a DisplayID
++     * timing block (DisplayID 1.x Type I or DisplayID 2.0 Type VII), while
++     * the EDID base block's preferred detailed timing is a lower-resolution
++     * compatibility mode. VR compositors that search only an output's
++     * *preferred* RandR modes when looking for a direct-mode HMD display —
++     * SteamVR's vrcompositor in particular — can never select the native
++     * mode unless it is flagged preferred.
++     *
++     * The display itself identifies as a headset via the Microsoft VR
++     * Vendor-Specific Data Block (CTA-861 extension), so this is scoped to
++     * VR/AR HMDs and never alters preferred-mode reporting for ordinary
++     * monitors. For an HMD the highest-resolution timing is by definition
++     * the native panel mode, regardless of which block carried it, so we
++     * pick the largest mode by area then refresh rate. Additive: the EDID
++     * DTD preferred flag, set further down, is left intact.
++     */
++    int preferredVrModeIndex = -1;
++    {
++        const MSFT_VSDB_PARSED_INFO *pMsftVsdb =
++            &pDpyEvo->parsedEdid.info.msftVsdbInfo;
++        NvBool isVrHeadset =
++            pMsftVsdb->valid &&
++            (pMsftVsdb->primaryUseCase == MSFT_VSDB_FOR_VIRTUAL_REALITY_HEADSETS ||
++             pMsftVsdb->primaryUseCase == MSFT_VSDB_FOR_AUGMENTED_REALITY);
++
++        if (isVrHeadset) {
++            NvU32 bestArea = 0, bestRrx1k = 0;
++            int j;
++            for (j = 0; j < pDpyEvo->parsedEdid.info.total_timings; j++) {
++                const NVT_TIMING *t = &pDpyEvo->parsedEdid.info.timing[j];
++                NvU32 area = (NvU32)t->HVisible * (NvU32)t->VVisible;
++                if (t->etc.status == 0) {
++                    continue;
++                }
++                if (area > bestArea ||
++                    (area == bestArea && t->etc.rrx1k > bestRrx1k)) {
++                    bestArea = area;
++                    bestRrx1k = t->etc.rrx1k;
++                    preferredVrModeIndex = j;
++                }
++            }
++        }
++    }
++
+     /* Scan through all EDID modes. */
+ 
+     for (i = 0; i < pDpyEvo->parsedEdid.info.total_timings; i++) {
+@@ -527,6 +576,19 @@
+         }
+ 
+         /*
++         * G2-Linux fix: for a VR headset, also flag the native (largest)
++         * panel mode as preferred — see the scan near the top of this
++         * function that computes preferredVrModeIndex. This is what lets
++         * SteamVR's vrcompositor, which matches only an output's preferred
++         * RandR modes, select the G2's native 4320x2160 mode instead of the
++         * low-resolution EDID compatibility timing.
++         */
++        if (i == preferredVrModeIndex) {
++
++            pReply->preferredMode = TRUE;
++        }
++
++        /*
+          * If the NVT_TIMING was patched for 3DVision above, then the
+          * NvModeTimings generated from it, when passed to
+          * nvFindEdidNVT_TIMING() during nvValidateModeForModeset(),
