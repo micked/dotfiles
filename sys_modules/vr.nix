@@ -64,7 +64,7 @@ in {
       XRT_COMPOSITOR_COMPUTE = "1";
       XRT_COMPOSITOR_FORCE_WAYLAND_DIRECT = "1";
       IPC_EXIT_WHEN_IDLE = "1";
-      # XRT_COMPOSITOR_DESIRED_MODE = "2";
+      XRT_COMPOSITOR_DESIRED_MODE = "1";
     };
 
     programs.steam = {
@@ -100,7 +100,17 @@ in {
         slimevr
         bsb-rules
       ];
+      extraRules = ''
+        KERNEL=="hidraw*", ATTRS{idVendor}=="2433", MODE="0660", GROUP="plugdev"
+      '';
+      extraHwdb = ''
+        id-input:modalias:input:*v2433pF103*
+         ID_INPUT_ACCELEROMETER=0
+         ID_INPUT_JOYSTICK=1
+      '';
     };
+
+    boot.kernelParams = ["usbhid.quirks=0x2433:0xf103:0x400"];
 
     networking.firewall = {
       allowedUDPPorts = [6969];
