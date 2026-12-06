@@ -64,6 +64,7 @@ in {
       XRT_COMPOSITOR_COMPUTE = "1";
       XRT_COMPOSITOR_FORCE_WAYLAND_DIRECT = "1";
       IPC_EXIT_WHEN_IDLE = "1";
+      IPC_EXIT_WHEN_IDLE_DELAY_MS = "120000";
       XRT_COMPOSITOR_DESIRED_MODE = "1";
     };
 
@@ -83,6 +84,7 @@ in {
         usbutils
         procps
       ];
+      extraCompatPackages = [pkgs.proton-ge-bin];
     };
 
     environment.systemPackages = with pkgs; [
