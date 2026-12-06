@@ -136,7 +136,7 @@
           # HP Reverb G2 at 90 Hz, rebased from the 610.57.04 patch at
           # https://vronlinux.org/docs/hardware/wmr/#reverb-g2-on-nvidia
           # (its DSC table hunks are identical to the BSB patch and dropped).
-          ./sys_modules/nvidia-g2-90hz.patch
+          # ./sys_modules/nvidia-g2-90hz.patch
         ];
       };
     };
