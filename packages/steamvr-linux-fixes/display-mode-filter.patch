@@ -1,0 +1,129 @@
+--- a/steamvr_linux_fixes.cpp
++++ b/steamvr_linux_fixes.cpp
+@@ -60,6 +60,8 @@
+       return (PFN_vkVoidFunction)Hook_vkEnumerateInstanceExtensionProperties;
+     if (strcmp(pName, "vkEnumerateInstanceLayerProperties") == 0)
+       return (PFN_vkVoidFunction)Hook_vkEnumerateInstanceLayerProperties;
++    if (strcmp(pName, "vkGetDisplayModePropertiesKHR") == 0 && RequestedDisplayRefreshHz() > 0.0f)
++      return (PFN_vkVoidFunction)Hook_vkGetDisplayModePropertiesKHR;
+   }
+ 
+   if (instance == VK_NULL_HANDLE)
+--- a/vulkan_hooks.cpp
++++ b/vulkan_hooks.cpp
+@@ -1,10 +1,98 @@
+ #include "vulkan_hooks.hpp"
+ #include "steamvr_linux_fixes.hpp"
+ 
++#include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <iostream>
+ #include <vector>
+ 
++#ifndef DEFAULT_DISPLAY_REFRESH_HZ
++#define DEFAULT_DISPLAY_REFRESH_HZ 0
++#endif
++
++// vrcompositor (CHmdWindowSDL::CreateDirectModeSurface) only considers display
++// modes whose resolution equals the size the HMD driver reports, and picks the
++// closest refresh rate among those. A headset that offers a different
++// resolution per refresh rate (Bigscreen Beyond: 5088x2544@75, 3840x1920@90)
++// can therefore never get its other mode. If none of the listed modes match,
++// vrcompositor falls back to the first one at 90 Hz, so hiding every mode but
++// the wanted refresh rate selects it.
++//
++// STEAMVR_LINUX_FIXES_REFRESH=<Hz> picks the rate (0 or empty = no filtering);
++// DEFAULT_DISPLAY_REFRESH_HZ is used when it is unset.
++float RequestedDisplayRefreshHz() {
++  static const float hz = [] {
++    const char* s = getenv("STEAMVR_LINUX_FIXES_REFRESH");
++    if (!s)
++      return (float)DEFAULT_DISPLAY_REFRESH_HZ;
++    char* end = nullptr;
++    float v = strtof(s, &end);
++    return (end != s && v > 0.0f) ? v : 0.0f;
++  }();
++  return hz;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL Hook_vkGetDisplayModePropertiesKHR(VkPhysicalDevice physicalDevice,
++                                                                  VkDisplayKHR display,
++                                                                  uint32_t* pPropertyCount,
++                                                                  VkDisplayModePropertiesKHR* pProperties) {
++  PFN_vkGetDisplayModePropertiesKHR next = nullptr;
++  {
++    std::lock_guard<std::mutex> lock(g_mapMutex);
++    auto inst = g_physDevToInstance.find(physicalDevice);
++    if (inst != g_physDevToInstance.end()) {
++      auto gipa = g_next_gipa.find(inst->second);
++      if (gipa != g_next_gipa.end())
++        next = (PFN_vkGetDisplayModePropertiesKHR)gipa->second(inst->second, "vkGetDisplayModePropertiesKHR");
++    }
++  }
++  if (!next)
++    return VK_ERROR_INITIALIZATION_FAILED;
++
++  const float hz = RequestedDisplayRefreshHz();
++  if (hz <= 0.0f)
++    return next(physicalDevice, display, pPropertyCount, pProperties);
++
++  uint32_t count = 0;
++  VkResult result = next(physicalDevice, display, &count, nullptr);
++  if (result != VK_SUCCESS)
++    return result;
++  std::vector<VkDisplayModePropertiesKHR> all(count);
++  result = next(physicalDevice, display, &count, all.data());
++  if (result < 0)
++    return result;
++  all.resize(count);
++
++  std::vector<VkDisplayModePropertiesKHR> kept;
++  for (const auto& mode : all) {
++    if (std::fabs(mode.parameters.refreshRate / 1000.0f - hz) < 1.0f)
++      kept.push_back(mode);
++  }
++  // Leave displays without a matching mode alone.
++  if (kept.empty())
++    kept = all;
++
++  if (!pProperties) {
++    *pPropertyCount = (uint32_t)kept.size();
++    return VK_SUCCESS;
++  }
++
++  if (kept.size() != all.size()) {
++    for (const auto& mode : all) {
++      bool hidden = std::fabs(mode.parameters.refreshRate / 1000.0f - hz) >= 1.0f;
++      std::cerr << (hidden ? "Hiding" : "Keeping") << " display mode " << mode.parameters.visibleRegion.width << "x"
++                << mode.parameters.visibleRegion.height << "@" << mode.parameters.refreshRate / 1000.0f
++                << "Hz (requested " << hz << " Hz)." << std::endl;
++    }
++  }
++
++  uint32_t n = *pPropertyCount < kept.size() ? *pPropertyCount : (uint32_t)kept.size();
++  memcpy(pProperties, kept.data(), n * sizeof(VkDisplayModePropertiesKHR));
++  *pPropertyCount = n;
++  return n < kept.size() ? VK_INCOMPLETE : VK_SUCCESS;
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL Hook_vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
+                                                      const VkAllocationCallbacks* pAllocator,
+                                                      VkInstance* pInstance) {
+--- a/vulkan_hooks.hpp
++++ b/vulkan_hooks.hpp
+@@ -26,4 +26,11 @@
+                                                          const VkAllocationCallbacks* pAllocator,
+                                                          VkSwapchainKHR* pSwapchain);
+ 
+-VKAPI_ATTR VkResult VKAPI_CALL Hook_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo);
+\ No newline at end of file
++VKAPI_ATTR VkResult VKAPI_CALL Hook_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo);
++
++float RequestedDisplayRefreshHz();
++
++VKAPI_ATTR VkResult VKAPI_CALL Hook_vkGetDisplayModePropertiesKHR(VkPhysicalDevice physicalDevice,
++                                                                  VkDisplayKHR display,
++                                                                  uint32_t* pPropertyCount,
++                                                                  VkDisplayModePropertiesKHR* pProperties);
+\ No newline at end of file

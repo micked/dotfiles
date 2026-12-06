@@ -5,6 +5,19 @@
   ...
 }: let
   cfgHome = config.xdg.configHome;
+
+  # Vulkan layer patching SteamVR's vrcompositor (only activates inside it).
+  # SteamVR only picks among display modes at the HMD's reported resolution,
+  # so the Beyond 2 is stuck at 5088x2544@75 while that mode is listed;
+  # refreshHz hides every other rate so it runs 3840x1920@90 instead (1920²
+  # per eye, upscaled in the headset - the same mode Monado's
+  # XRT_COMPOSITOR_DESIRED_MODE=1 uses). null = leave the mode list alone.
+  # Override per run with STEAMVR_LINUX_FIXES_REFRESH=<Hz> (0 = no filter) or
+  # DISABLE_STEAMVR_LINUX_FIXES=1.
+  steamvr-linux-fixes = pkgs.callPackage ../packages/steamvr-linux-fixes {
+    refreshHz = 90;
+  };
+
   # Switch the OpenXR/OpenVR runtime between Monado, WiVRn and SteamVR.
   # Monado's and WiVRn's files are staged by home-manager under
   # openxr_monado/openxr_wivrn/openvr_monado (below) and symlinked into place;
@@ -121,6 +134,8 @@ in {
     #baballonia
     #index_camera_passthrough
   ];
+
+  xdg.dataFile."vulkan/implicit_layer.d/VkLayer_steamvr_linux_fixes.json".source = "${steamvr-linux-fixes}/share/vulkan/implicit_layer.d/VkLayer_steamvr_linux_fixes.json";
 
   xdg.configFile."openxr_monado/1/active_runtime.json".source = "${osConfig.services.monado.package}/share/openxr/1/openxr_monado.json";
   xdg.configFile."openxr_wivrn/1/active_runtime.json".source = "${osConfig.services.wivrn.package}/share/openxr/1/openxr_wivrn.json";
