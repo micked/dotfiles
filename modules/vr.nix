@@ -9,13 +9,18 @@
   # Vulkan layer patching SteamVR's vrcompositor (only activates inside it).
   # SteamVR only picks among display modes at the HMD's reported resolution,
   # so the Beyond 2 is stuck at 5088x2544@75 while that mode is listed;
-  # refreshHz hides every other rate so it runs 3840x1920@90 instead (1920²
+  # refreshHz hides every other rate so SteamVR selects 3840x1920@90 (1920²
   # per eye, upscaled in the headset - the same mode Monado's
   # XRT_COMPOSITOR_DESIRED_MODE=1 uses). null = leave the mode list alone.
   # Override per run with STEAMVR_LINUX_FIXES_REFRESH=<Hz> (0 = no filter) or
   # DISABLE_STEAMVR_LINUX_FIXES=1.
+  #
+  # 90 does NOT work yet: the mode gets selected, but vrcompositor still
+  # renders at the HMD's reported 5088x2544, the GPU MMU-faults (NVIDIA Xid
+  # 31) and the render-thread watchdog aborts after ~6 s. The HMD itself
+  # would have to report 1920 per eye.
   steamvr-linux-fixes = pkgs.callPackage ../packages/steamvr-linux-fixes {
-    refreshHz = 90;
+    refreshHz = null;
   };
 
   # Switch the OpenXR/OpenVR runtime between Monado, WiVRn and SteamVR.
