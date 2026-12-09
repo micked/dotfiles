@@ -144,6 +144,7 @@ in {
       publicShare = "$HOME/.local/public";
       templates = "$HOME/templates";
       videos = "$HOME";
+      projects = "$HOME/keep";
       createDirectories = true;
       setSessionVariables = true;
     };

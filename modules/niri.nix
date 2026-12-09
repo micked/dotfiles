@@ -60,6 +60,8 @@ in {
 
     prefer-no-csd
 
+    screenshot-path "~/pictures/Screenshot from %Y-%m-%d %H-%M-%S.png"
+
     spawn-at-startup "${lib.getExe noctalia}"
 
     binds {
