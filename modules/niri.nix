@@ -15,10 +15,22 @@ in {
     xwayland-satellite
   ];
 
-  # programs.noctalia = {
-  #   enable = true;
-  #   package = noctalia;
-  # };
+  programs.noctalia = {
+    enable = true;
+    package = noctalia;
+    settings.idle.behavior = {
+      lock = {
+        action = "lock";
+        timeout = 600;
+        enabled = true;
+      };
+      screen-off = {
+        action = "screen_off";
+        timeout = 660;
+        enabled = true;
+      };
+    };
+  };
 
   xdg.configFile."niri/config.kdl".text = ''
     input {
@@ -50,6 +62,8 @@ in {
         Mod+W { close-window; }
 
         Mod+R hotkey-overlay-title="Run an Application: fuzzel" { spawn "${lib.getExe pkgs.fuzzel}"; }
+
+        Mod+Alt+L { spawn "${lib.getExe noctalia}" "msg" "session" "lock"; }
 
         Mod+Left  { focus-column-left; }
         Mod+Down  { focus-window-down; }
