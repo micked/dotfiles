@@ -18,16 +18,23 @@ in {
   programs.noctalia = {
     enable = true;
     package = noctalia;
-    settings.idle.behavior = {
-      lock = {
-        action = "lock";
-        timeout = 600;
-        enabled = true;
+    settings = {
+      idle.behavior = {
+        lock = {
+          action = "lock";
+          timeout = 600;
+          enabled = true;
+        };
+        screen-off = {
+          action = "screen_off";
+          timeout = 660;
+          enabled = true;
+        };
       };
-      screen-off = {
-        action = "screen_off";
-        timeout = 660;
-        enabled = true;
+      widget.clock.format = "{:%H:%M · %Y-%m-%d}";
+      shell = {
+        telemetry_enabled = false;
+        screenshot.directory = "/home/msk/pictures";
       };
     };
   };
